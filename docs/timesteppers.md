@@ -153,7 +153,7 @@ smaller timestep than stability permits, especially for large stage counts.
 The existing RKC implementations follow
 [Verwer, Hundsdorfer, and Sommeijer (1990)](https://doi.org/10.1007/BF01386405).
 They cache Chebyshev values and derivatives at
-$w_0=1+\mathrm{damping}/s^2$ using the problem's backend.
+$w_0=1+\mathrm{damping}/s^2$ as Python floats.
 `RKC1` defaults to `damping=0.05`, and `RKC2` to `damping=2/13`.
 RKC1 requires at least one stage and RKC2 at least two. Positive damping is
 required by their current derivative formulas.

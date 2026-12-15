@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from math import acosh, cosh, sinh, sqrt
 from numbers import Integral
 from typing import Any
 
@@ -263,18 +264,19 @@ class RKC1(TimeStepper):
 
     def __post_init__(self):
         _validate_polygrad(self.polygrad, 1, "RKC1")
-        w0 = self.problem.vg.to_backend(1 + (self.damping/(self.polygrad**2)))
-        s = self.problem.vg.arange(0, self.polygrad+1)
-        T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
-        dT_w0 = s*self.problem.vg.lib.sinh(s*self.problem.vg.lib.arccosh(w0))/self.problem.vg.lib.sqrt(w0**2 - 1)
-        b = 1/T_w0
+        # Python floats: tensor coefficients make torch.compile recompile for every t.
+        s = self.polygrad
+        w0 = 1 + self.damping/s**2
+        T_w0 = [cosh(j*acosh(w0)) for j in range(s + 1)]
+        dT_w0 = [j*sinh(j*acosh(w0))/sqrt(w0**2 - 1) for j in range(s + 1)]
+        b = [1/T for T in T_w0]
 
-        w1 = T_w0[-1]/dT_w0[-1]
-        self.mu0 = 2 * w0 * (b[2:]/b[1:-1])
-        self.mu1 = 2 * w1 * (b[2:]/b[1:-1])
+        w1 = T_w0[s]/dT_w0[s]
+        self.mu0 = tuple(2*w0*b[j]/b[j - 1] for j in range(2, s + 1))
+        self.mu1 = tuple(2*w1*b[j]/b[j - 1] for j in range(2, s + 1))
         self.mu11 = w1/w0
-        self.nu  = -(b[2:]/b[:-2])
-        self.c = w1 * (dT_w0/T_w0)[1:-1]
+        self.nu = tuple(-b[j]/b[j - 2] for j in range(2, s + 1))
+        self.c = tuple(w1*dT_w0[j]/T_w0[j] for j in range(1, s))
 
     @property
     def order(self) -> int:
@@ -285,10 +287,8 @@ class RKC1(TimeStepper):
         Y_curr = u + self.mu11 * dt * self.problem.rhs(t, u)
         for j in range(self.polygrad-1):
             rhs = self.problem.rhs(t + self.c[j]*dt, Y_curr)
-            Y_new = (  self.mu0[j] * Y_curr 
-                     + self.nu[j] * Y_prev
-                     + (1 - self.mu0[j] - self.nu[j]) * u
-                     + self.mu1[j] * dt * rhs)
+            Y_new = (u + self.mu0[j] * (Y_curr - u)
+                     + self.nu[j] * (Y_prev - u) + self.mu1[j] * dt * rhs)
             Y_prev = Y_curr
             Y_curr = Y_new
         return Y_curr
@@ -309,23 +309,26 @@ class RKC2(TimeStepper):
 
     def __post_init__(self):
         _validate_polygrad(self.polygrad, 2, "RKC2")
-        w0 = self.problem.vg.to_backend(1 + (self.damping/self.polygrad**2))
-        s = self.problem.vg.arange(0, self.polygrad+1)
-        T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
-        dT_w0 = s*self.problem.vg.lib.sinh(s*self.problem.vg.lib.arccosh(w0))/self.problem.vg.lib.sqrt(w0**2 - 1)
-        d2T_w0 = (s*s * T_w0 - w0 * dT_w0) / (w0**2 - 1)
-        b = d2T_w0/dT_w0**2
-        b = self.problem.vg.set(b, 0, b[2])
-        b = self.problem.vg.set(b, 1, b[2])
+        # Python floats: tensor coefficients make torch.compile recompile for every t.
+        s = self.polygrad
+        w0 = 1 + self.damping/s**2
+        T_w0 = [cosh(j*acosh(w0)) for j in range(s + 1)]
+        dT_w0 = [j*sinh(j*acosh(w0))/sqrt(w0**2 - 1) for j in range(s + 1)]
+        d2T_w0 = [(j*j*T_w0[j] - w0*dT_w0[j])/(w0**2 - 1) for j in range(s + 1)]
+        b = [d2T_w0[j]/dT_w0[j]**2 for j in range(2, s + 1)]
+        b = [b[0], b[0]] + b
 
-        w1 = dT_w0[-1]/d2T_w0[-1]
-        self.mu0 = 2 * w0 * (b[2:]/b[1:-1])
-        self.mu1 = 2 * w1 * (b[2:]/b[1:-1])
+        w1 = dT_w0[s]/d2T_w0[s]
+        self.mu0 = tuple(2*w0*b[j]/b[j - 1] for j in range(2, s + 1))
+        self.mu1 = tuple(2*w1*b[j]/b[j - 1] for j in range(2, s + 1))
         self.mu11 = b[1]*w1
-        self.nu  = -(b[2:]/b[:-2])
-        self.gamma = -(1-b[1:-1]*T_w0[1:-1])*self.mu1
-        c = w1 * (d2T_w0/dT_w0)
-        self.c = self.problem.vg.set(c[1:-1], 0, c[2]/dT_w0[2])
+        self.nu = tuple(-b[j]/b[j - 2] for j in range(2, s + 1))
+        self.gamma = tuple(
+            -(1 - b[j]*T_w0[j])*mu for j, mu in enumerate(self.mu1, start=1)
+        )
+        self.c = (w1*d2T_w0[2]/dT_w0[2]**2,) + tuple(
+            w1*d2T_w0[j]/dT_w0[j] for j in range(2, s)
+        )
 
     @property
     def order(self) -> int:
@@ -337,11 +340,9 @@ class RKC2(TimeStepper):
         Y_curr = u + self.mu11 * dt * rhs_0
         for j in range(self.polygrad-1):
             rhs = self.problem.rhs(t + self.c[j]*dt, Y_curr)
-            Y_new = (  self.mu0[j] * Y_curr
-                     + self.nu[j] * Y_prev
-                     + ( 1 - self.mu0[j] - self.nu[j] ) * u
-                     + self.mu1[j] * dt * rhs
-                     + self.gamma[j] * dt * rhs_0)
+            Y_new = (u + self.mu0[j] * (Y_curr - u)
+                     + self.nu[j] * (Y_prev - u)
+                     + self.mu1[j] * dt * rhs + self.gamma[j] * dt * rhs_0)
             Y_prev = Y_curr
             Y_curr = Y_new
         return Y_curr
