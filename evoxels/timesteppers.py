@@ -113,6 +113,10 @@ class ExponentialEuler(TimeStepper):
     problem: SemiLinearODE
     dt: float
 
+    # Degree-6 Padé coefficients of varphi_1 (numerator, denominator).
+    _PADE_N = (1, 1/26,  5/156,  1/858, 1/5720,  1/205920, 1/8648640)
+    _PADE_D = (1, -6/13, 5/52,  -5/429, 1/1144, -1/25740,  1/1235520)
+
     def __post_init__(self):
         # Cache the fixed-step spectral factor for the standard step() path.
         self.phi_1_k_squared = self.phi1(self.dt*self.problem.fourier_symbol)
@@ -126,14 +130,10 @@ class ExponentialEuler(TimeStepper):
         Coefficients for the degree-6 Padé approximation are taken from
         Hochbruck, Lubich, Selhofer (1998), doi:10.1137/S1064827595295337
         """
-        Q = 6
-        N = [1, 1/26,  5/156,  1/858, 1/5720,  1/205920, 1/8648640]
-        D = [1, -6/13, 5/52,  -5/429, 1/1144, -1/25740,  1/1235520]
-
         mask = self.problem.vg.lib.abs(z) < 0.5
         safe_z = self.problem.vg.lib.where(mask, 1.0, z)
         phi_direct = (self.problem.vg.lib.exp(z) - 1) / safe_z
-        phi_pade = self.phiPade(z, Q, N, D)
+        phi_pade = self.phiPade(z, 6, self._PADE_N, self._PADE_D)
         return self.problem.vg.lib.where(mask, phi_pade, phi_direct)
 
     def phiPade(self, z, Q, Ncoeff, Dcoeff):
@@ -172,6 +172,69 @@ class ExponentialEuler(TimeStepper):
         dc_fft = dt * phi_1_k_squared * self.problem.vg.rfftn(dc, dc.shape)
         update = self.problem.vg.irfftn(dc_fft, dc.shape)[:,:u.shape[1]]
         return u + update
+
+
+@dataclass(eq=False)
+class ExponentialRK2(ExponentialEuler):
+    """Second-order exponential Runge-Kutta (ETD2RK) for semilinear problems.
+
+    Two-stage method of Cox, Matthews (2002), doi:10.1006/jcph.2002.6995,
+    i.e. the c2 = 1 member of the second-order family (5.3) in
+    Hochbruck, Ostermann (2005), doi:10.1137/040611434.
+    Update, with z = dt L:
+        a       = u_n + dt * varphi_1(z) * rhs(t_n, u_n)
+        u_{n+1} = a + dt * varphi_2(z) * (rhs(t_n + dt, a) - exp(z) * rhs(t_n, u_n))
+    where
+        varphi_2(z) = (varphi_1(z) - 1) / z.
+    This equals the usual form in terms of N(t, u) = rhs(t, u) - L u, but only
+    needs the complete right-hand side.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Cache the remaining fixed-step factors for the standard step() path.
+        z = self.dt*self.problem.fourier_symbol
+        self.phi_2_k_squared = self.phi2(z)
+        self.exp_k_squared = self.problem.vg.lib.exp(z)
+
+    def phi2(self, z):
+        """Compute varphi_2(z) = (varphi_1(z)-1)/z
+
+        For small z the Padé approximation N/D of varphi_1 is inserted, where
+        the leading terms cancel exactly: varphi_2 ≈ ((N-D)/z) / D.
+        """
+        N = [n - d for n, d in zip(self._PADE_N[1:], self._PADE_D[1:])] + [0]
+
+        mask = self.problem.vg.lib.abs(z) < 0.5
+        safe_z = self.problem.vg.lib.where(mask, 1.0, z)
+        phi_direct = (self.phi1(z) - 1) / safe_z
+        phi_pade = self.phiPade(z, 6, N, self._PADE_D)
+        return self.problem.vg.lib.where(mask, phi_pade, phi_direct)
+
+    @property
+    def order(self) -> int:
+        return 2
+
+    def step(self, t: float, u: State) -> State:
+        return self._advance(t, self.dt, u, self.phi_1_k_squared,
+                             self.phi_2_k_squared, self.exp_k_squared)
+
+    def step_dt(self, t: float, dt: float, u: State) -> State:
+        z = dt*self.problem.fourier_symbol
+        return self._advance(t, dt, u, self.phi1(z), self.phi2(z),
+                             self.problem.vg.lib.exp(z))
+
+    def _advance(self, t, dt, u, phi_1, phi_2, exp_z):
+        """Predictor-corrector step for given spectral factors."""
+        vg = self.problem.vg
+        dc = self.pad(self.problem.rhs(t, u))
+        dc_fft = vg.rfftn(dc, dc.shape)
+        a = u + vg.irfftn(dt * phi_1 * dc_fft, dc.shape)[:,:u.shape[1]]
+
+        dc_a = self.pad(self.problem.rhs(t + dt, a))
+        dc_a_fft = vg.rfftn(dc_a, dc.shape)
+        corr_fft = dt * phi_2 * (dc_a_fft - exp_z * dc_fft)
+        return a + vg.irfftn(corr_fft, dc.shape)[:,:u.shape[1]]
 
 
 @dataclass(eq=False)

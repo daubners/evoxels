@@ -12,6 +12,7 @@ independently of the spatial discretization's order.
 | `RungeKutta4` | 4 | 4 RHS evaluations | Nonstiff problems |
 | `PseudoSpectralIMEX` | 1 | 1 RHS evaluation and a forward/inverse transform pair | Semilinear problems with a stiff spectral linear part |
 | `ExponentialEuler` | 1 | 1 RHS evaluation and a forward/inverse transform pair | Exponential integration of the spectral linear part |
+| `ExponentialRK2` | 2 | 2 RHS evaluations and two forward/inverse transform pairs | Second-order exponential integration of the spectral linear part |
 | `RKC1` | 1 | `polygrad` RHS evaluations | Explicit stabilized Chebyshev integration |
 | `RKC2` | 2 | `polygrad` RHS evaluations | Explicit stabilized Chebyshev integration |
 | `ROCK2` | 2 | `polygrad` RHS evaluations | Orthogonal Chebyshev integration with a two-stage finish |
@@ -79,9 +80,9 @@ $$
 These explicit schemes require the usual timestep stability restrictions for
 the discretized problem.
 
-## Fourier IMEX and exponential Euler
+## Fourier IMEX and exponential integrators
 
-Both Fourier schemes require a `SemiLinearODE` with a `fourier_symbol` and
+All Fourier schemes require a `SemiLinearODE` with a `fourier_symbol` and
 compatible FFT boundary configuration. Writing $L$ for this spectral linear
 operator, their implemented updates are
 
@@ -96,17 +97,42 @@ u_{n+1}=u_n+h\varphi_1(hL)F(t_n,u_n),\qquad
 \qquad\text{(`ExponentialEuler`)}.
 $$
 
+`ExponentialRK2` uses the exponential Euler step as a predictor and adds a
+second-order correction:
+
+$$
+\begin{aligned}
+a &= u_n+h\varphi_1(hL)F(t_n,u_n),\\
+u_{n+1} &= a+h\varphi_2(hL)\left[F(t_n+h,a)-e^{hL}F(t_n,u_n)\right],\qquad
+\varphi_2(z)=\frac{\varphi_1(z)-1}{z}.
+\end{aligned}
+$$
+
+This is the ETD2RK scheme of Cox and Matthews, rewritten in terms of the
+complete RHS $F$ instead of the nonlinear remainder $F-Lu$.
+
 The complete RHS is evaluated in physical space, padded for the configured
 boundary conditions, transformed, multiplied by the spectral factor, transformed
 back, and cropped. Fixed-step spectral factors are cached; `step_dt` recomputes
 them for the supplied increment. Exponential Euler evaluates $\varphi_1$ near
-zero using the existing degree-six Padé approximation to avoid cancellation.
+zero using the existing degree-six Padé approximation to avoid cancellation;
+$\varphi_2$ is derived from the same coefficients.
 The remaining nonlinear terms still constrain stability and accuracy.
+
+$L$ only needs to approximate the stiff part of the RHS. For real negative
+eigenvalues, `ExponentialRK2` is linearly stable for any timestep if $L$ is at
+least half as large as the true stiff operator
+([Chow and Ruuth 2021](https://arxiv.org/abs/2104.12340)), but a much too large
+$L$ reduces accuracy. Problems that clip or project the state in `post_step`
+may not reach second order in time.
 
 See [Zhu et al. (1999)](https://doi.org/10.1103/PhysRevE.60.3564) for the
 semi-implicit Fourier spectral method, and
 [Hochbruck, Lubich, and Selhofer (1998)](https://doi.org/10.1137/S1064827595295337)
-for exponential integration.
+for exponential integration. `ExponentialRK2` follows
+[Cox and Matthews (2002)](https://doi.org/10.1006/jcph.2002.6995); its order for
+stiff parabolic problems is analyzed in
+[Hochbruck and Ostermann (2005)](https://doi.org/10.1137/040611434).
 
 ## Stabilized explicit schemes
 
