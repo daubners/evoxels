@@ -23,6 +23,7 @@ from evoxels.timesteppers import (
     RKL2,
     ROCK2,
     ExponentialEuler,
+    ExponentialRK2,
     ForwardEuler,
     PseudoSpectralIMEX,
     RungeKutta4,
@@ -66,7 +67,7 @@ def _multifield_state(vg, arrays):
 @pytest.mark.parametrize(
     "stepper_cls",
     [ForwardEuler, RungeKutta4, PseudoSpectralIMEX, ExponentialEuler,
-     RKC1, RKC2, ROCK2, RKL1, RKL2],
+     ExponentialRK2, RKC1, RKC2, ROCK2, RKL1, RKL2],
 )
 def test_reaction_diffusion_sbm_supports_all_step_dt_adapters(stepper_cls):
     vf = evo.VoxelFields((4, 4, 4), domain_size=(4, 4, 4))

@@ -82,15 +82,15 @@ class VoxelGrid(FDStencils):
     
     def axes(self) -> tuple[Any, ...]:
         """ Returns the 1D coordinate arrays along each axis. """
-        return tuple(self.lib.arange(0, n) * self.spacing[i] + self.origin[i]
+        return tuple(self.arange(0, n) * self.spacing[i] + self.origin[i]
                      for i, n in enumerate(self.shape))
     
     def fft_axes(self) -> tuple[Any, ...]:
-        return tuple(2 * self.lib.pi * self.lib.fft.fftfreq(points, step)
+        return tuple(2 * self.lib.pi * self.fftfreq(points, step)
                      for points, step in zip(self.shape, self.spacing))
     
     def rfft_axes(self) -> tuple[Any, ...]:
-        return tuple(2 * self.lib.pi * self.lib.fft.rfftfreq(points, step)
+        return tuple(2 * self.lib.pi * self.rfftfreq(points, step)
                      for points, step in zip(self.shape, self.spacing))
     
     def meshgrid(self) -> tuple[Any, ...]:
@@ -119,9 +119,9 @@ class VoxelGrid(FDStencils):
     
     def rfft_k_squared_nonperiodic(self):
         if self.convention == 'cell_center':
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.fftfreq(2*self.shape[0], self.spacing[0])
         else:   
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.fftfreq(2*self.shape[0]-2, self.spacing[0])
         _, a_y, _ = self.fft_axes()
         _, _, a_z = self.rfft_axes()
         kx, ky, kz = self.lib.meshgrid(a_x, a_y, a_z, indexing='ij')
@@ -165,9 +165,9 @@ class VoxelGrid(FDStencils):
         for the FFT representation used with non-periodic x BCs.
         """
         if self.convention == 'cell_center':
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.fftfreq(2*self.shape[0], self.spacing[0])
         else:   
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.fftfreq(2*self.shape[0]-2, self.spacing[0])
         _, a_y, _ = self.fft_axes()
         _, _, a_z = self.rfft_axes()
 
@@ -225,7 +225,6 @@ class VoxelGridTorch(VoxelGrid):
                 "CUDA not available, defaulting device to cpu. "
                 "To avoid this warning, set device=torch.device('cpu')",
             )
-        torch.set_default_device(self.device)
 
         # Handle torch precision
         if precision == 'float32':
@@ -286,6 +285,12 @@ class VoxelGridTorch(VoxelGrid):
 
     def arange(self, start, stop):
         return self.torch.arange(start, stop, dtype=self.precision, device=self.device)
+
+    def fftfreq(self, n, d):
+        return self.torch.fft.fftfreq(n, d, dtype=self.precision, device=self.device)
+
+    def rfftfreq(self, n, d):
+        return self.torch.fft.rfftfreq(n, d, dtype=self.precision, device=self.device)
 
     def take_along_dim(self, field, idx, dim=0):
         return self.torch.take_along_dim(field, idx, dim=dim)
@@ -363,6 +368,12 @@ class VoxelGridJax(VoxelGrid):
 
     def arange(self, start, stop):
         return self.jnp.arange(start, stop, dtype=self.precision)
+
+    def fftfreq(self, n, d):
+        return self.jnp.fft.fftfreq(n, d, dtype=self.precision)
+
+    def rfftfreq(self, n, d):
+        return self.jnp.fft.rfftfreq(n, d, dtype=self.precision)
 
     def take_along_dim(self, field, idx, dim=0):
         return self.jnp.take_along_axis(field, idx, axis=dim)

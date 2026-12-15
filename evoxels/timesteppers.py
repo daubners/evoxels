@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from math import acosh, cosh, sinh, sqrt
 from numbers import Integral
 from typing import Any
 
@@ -7,6 +8,16 @@ from ._rock2_coefficients import DEGREES, FP1, FP2, RECF
 from .pdes import ODE, SemiLinearODE
 
 State = Any  # e.g. torch.Tensor or jax.Array
+
+
+def _validate_polygrad(polygrad, minimum, scheme):
+    """Require an integer stage count of at least ``minimum``."""
+    message = f"polygrad must be an integer >= {minimum} for {scheme}"
+    if isinstance(polygrad, bool) or not isinstance(polygrad, Integral):
+        raise TypeError(message)
+    if polygrad < minimum:
+        raise ValueError(message)
+
 
 class TimeStepper(ABC):
     """Abstract interface for single‐step timestepping schemes."""
@@ -113,6 +124,10 @@ class ExponentialEuler(TimeStepper):
     problem: SemiLinearODE
     dt: float
 
+    # Degree-6 Padé coefficients of varphi_1 (numerator, denominator).
+    _PADE_N = (1, 1/26,  5/156,  1/858, 1/5720,  1/205920, 1/8648640)
+    _PADE_D = (1, -6/13, 5/52,  -5/429, 1/1144, -1/25740,  1/1235520)
+
     def __post_init__(self):
         # Cache the fixed-step spectral factor for the standard step() path.
         self.phi_1_k_squared = self.phi1(self.dt*self.problem.fourier_symbol)
@@ -126,14 +141,10 @@ class ExponentialEuler(TimeStepper):
         Coefficients for the degree-6 Padé approximation are taken from
         Hochbruck, Lubich, Selhofer (1998), doi:10.1137/S1064827595295337
         """
-        Q = 6
-        N = [1, 1/26,  5/156,  1/858, 1/5720,  1/205920, 1/8648640]
-        D = [1, -6/13, 5/52,  -5/429, 1/1144, -1/25740,  1/1235520]
-
         mask = self.problem.vg.lib.abs(z) < 0.5
         safe_z = self.problem.vg.lib.where(mask, 1.0, z)
         phi_direct = (self.problem.vg.lib.exp(z) - 1) / safe_z
-        phi_pade = self.phiPade(z, Q, N, D)
+        phi_pade = self.phiPade(z, 6, self._PADE_N, self._PADE_D)
         return self.problem.vg.lib.where(mask, phi_pade, phi_direct)
 
     def phiPade(self, z, Q, Ncoeff, Dcoeff):
@@ -175,12 +186,76 @@ class ExponentialEuler(TimeStepper):
 
 
 @dataclass(eq=False)
+class ExponentialRK2(ExponentialEuler):
+    """Second-order exponential Runge-Kutta (ETD2RK) for semilinear problems.
+
+    Two-stage method of Cox, Matthews (2002), doi:10.1006/jcph.2002.6995,
+    i.e. the c2 = 1 member of the second-order family (5.3) in
+    Hochbruck, Ostermann (2005), doi:10.1137/040611434.
+    Update, with z = dt L:
+        a       = u_n + dt * varphi_1(z) * rhs(t_n, u_n)
+        u_{n+1} = a + dt * varphi_2(z) * (rhs(t_n + dt, a) - exp(z) * rhs(t_n, u_n))
+    where
+        varphi_2(z) = (varphi_1(z) - 1) / z.
+    This equals the usual form in terms of N(t, u) = rhs(t, u) - L u, but only
+    needs the complete right-hand side.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Cache the remaining fixed-step factors for the standard step() path.
+        z = self.dt*self.problem.fourier_symbol
+        self.phi_2_k_squared = self.phi2(z)
+        self.exp_k_squared = self.problem.vg.lib.exp(z)
+
+    def phi2(self, z):
+        """Compute varphi_2(z) = (varphi_1(z)-1)/z
+
+        For small z the Padé approximation N/D of varphi_1 is inserted, where
+        the leading terms cancel exactly: varphi_2 ≈ ((N-D)/z) / D.
+        """
+        N = [n - d for n, d in zip(self._PADE_N[1:], self._PADE_D[1:])] + [0]
+
+        mask = self.problem.vg.lib.abs(z) < 0.5
+        safe_z = self.problem.vg.lib.where(mask, 1.0, z)
+        phi_direct = (self.phi1(z) - 1) / safe_z
+        phi_pade = self.phiPade(z, 6, N, self._PADE_D)
+        return self.problem.vg.lib.where(mask, phi_pade, phi_direct)
+
+    @property
+    def order(self) -> int:
+        return 2
+
+    def step(self, t: float, u: State) -> State:
+        return self._advance(t, self.dt, u, self.phi_1_k_squared,
+                             self.phi_2_k_squared, self.exp_k_squared)
+
+    def step_dt(self, t: float, dt: float, u: State) -> State:
+        z = dt*self.problem.fourier_symbol
+        return self._advance(t, dt, u, self.phi1(z), self.phi2(z),
+                             self.problem.vg.lib.exp(z))
+
+    def _advance(self, t, dt, u, phi_1, phi_2, exp_z):
+        """Predictor-corrector step for given spectral factors."""
+        vg = self.problem.vg
+        dc = self.pad(self.problem.rhs(t, u))
+        dc_fft = vg.rfftn(dc, dc.shape)
+        a = u + vg.irfftn(dt * phi_1 * dc_fft, dc.shape)[:,:u.shape[1]]
+
+        dc_a = self.pad(self.problem.rhs(t + dt, a))
+        dc_a_fft = vg.rfftn(dc_a, dc.shape)
+        corr_fft = dt * phi_2 * (dc_a_fft - exp_z * dc_fft)
+        return a + vg.irfftn(corr_fft, dc.shape)[:,:u.shape[1]]
+
+
+@dataclass(eq=False)
 class RKC1(TimeStepper):
     """Runge-Kutta-Chebyshev Scheme of order 1.
     
     Based on the publication
     "Convergence properties of the Runge-Kutta-Chebyshev method" by
     Verwer, Hundsdorfer, Sommeijer (1990), doi: 10.1007/BF01386405
+    ``polygrad`` is the fixed number of stages (at least 1).
     """
     problem: ODE
     dt: float
@@ -188,18 +263,20 @@ class RKC1(TimeStepper):
     damping: float = 0.05
 
     def __post_init__(self):
-        w0 = self.problem.vg.to_backend(1 + (self.damping/(self.polygrad**2)))
-        s = self.problem.vg.arange(0, self.polygrad+1)
-        T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
-        dT_w0 = s*self.problem.vg.lib.sinh(s*self.problem.vg.lib.arccosh(w0))/self.problem.vg.lib.sqrt(w0**2 - 1)
-        b = 1/T_w0
+        _validate_polygrad(self.polygrad, 1, "RKC1")
+        # Python floats: tensor coefficients make torch.compile recompile for every t.
+        s = self.polygrad
+        w0 = 1 + self.damping/s**2
+        T_w0 = [cosh(j*acosh(w0)) for j in range(s + 1)]
+        dT_w0 = [j*sinh(j*acosh(w0))/sqrt(w0**2 - 1) for j in range(s + 1)]
+        b = [1/T for T in T_w0]
 
-        w1 = T_w0[-1]/dT_w0[-1]
-        self.mu0 = 2 * w0 * (b[2:]/b[1:-1])
-        self.mu1 = 2 * w1 * (b[2:]/b[1:-1])
+        w1 = T_w0[s]/dT_w0[s]
+        self.mu0 = tuple(2*w0*b[j]/b[j - 1] for j in range(2, s + 1))
+        self.mu1 = tuple(2*w1*b[j]/b[j - 1] for j in range(2, s + 1))
         self.mu11 = w1/w0
-        self.nu  = -(b[2:]/b[:-2])
-        self.c = w1 * (dT_w0/T_w0)[1:-1]
+        self.nu = tuple(-b[j]/b[j - 2] for j in range(2, s + 1))
+        self.c = tuple(w1*dT_w0[j]/T_w0[j] for j in range(1, s))
 
     @property
     def order(self) -> int:
@@ -210,10 +287,8 @@ class RKC1(TimeStepper):
         Y_curr = u + self.mu11 * dt * self.problem.rhs(t, u)
         for j in range(self.polygrad-1):
             rhs = self.problem.rhs(t + self.c[j]*dt, Y_curr)
-            Y_new = (  self.mu0[j] * Y_curr 
-                     + self.nu[j] * Y_prev
-                     + (1 - self.mu0[j] - self.nu[j]) * u
-                     + self.mu1[j] * dt * rhs)
+            Y_new = (u + self.mu0[j] * (Y_curr - u)
+                     + self.nu[j] * (Y_prev - u) + self.mu1[j] * dt * rhs)
             Y_prev = Y_curr
             Y_curr = Y_new
         return Y_curr
@@ -225,6 +300,7 @@ class RKC2(TimeStepper):
     Based on the publication
     "Convergence properties of the Runge-Kutta-Chebyshev method" by
     Verwer, Hundsdorfer, Sommeijer (1990), doi: 10.1007/BF01386405
+    ``polygrad`` is the fixed number of stages (at least 2).
     """
     problem: ODE
     dt: float
@@ -232,23 +308,27 @@ class RKC2(TimeStepper):
     damping: float = 2/13
 
     def __post_init__(self):
-        w0 = self.problem.vg.to_backend(1 + (self.damping/self.polygrad**2))
-        s = self.problem.vg.arange(0, self.polygrad+1)
-        T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
-        dT_w0 = s*self.problem.vg.lib.sinh(s*self.problem.vg.lib.arccosh(w0))/self.problem.vg.lib.sqrt(w0**2 - 1)
-        d2T_w0 = (s*s * T_w0 - w0 * dT_w0) / (w0**2 - 1)
-        b = d2T_w0/dT_w0**2
-        b = self.problem.vg.set(b, 0, b[2])
-        b = self.problem.vg.set(b, 1, b[2])
+        _validate_polygrad(self.polygrad, 2, "RKC2")
+        # Python floats: tensor coefficients make torch.compile recompile for every t.
+        s = self.polygrad
+        w0 = 1 + self.damping/s**2
+        T_w0 = [cosh(j*acosh(w0)) for j in range(s + 1)]
+        dT_w0 = [j*sinh(j*acosh(w0))/sqrt(w0**2 - 1) for j in range(s + 1)]
+        d2T_w0 = [(j*j*T_w0[j] - w0*dT_w0[j])/(w0**2 - 1) for j in range(s + 1)]
+        b = [d2T_w0[j]/dT_w0[j]**2 for j in range(2, s + 1)]
+        b = [b[0], b[0]] + b
 
-        w1 = dT_w0[-1]/d2T_w0[-1]
-        self.mu0 = 2 * w0 * (b[2:]/b[1:-1])
-        self.mu1 = 2 * w1 * (b[2:]/b[1:-1])
+        w1 = dT_w0[s]/d2T_w0[s]
+        self.mu0 = tuple(2*w0*b[j]/b[j - 1] for j in range(2, s + 1))
+        self.mu1 = tuple(2*w1*b[j]/b[j - 1] for j in range(2, s + 1))
         self.mu11 = b[1]*w1
-        self.nu  = -(b[2:]/b[:-2])
-        self.gamma = -(1-b[1:-1]*T_w0[1:-1])*self.mu1
-        self.c = w1 * (d2T_w0/dT_w0)[1:-1]
-        self.c = self.problem.vg.set(self.c, 0, self.c[1]/dT_w0[2])
+        self.nu = tuple(-b[j]/b[j - 2] for j in range(2, s + 1))
+        self.gamma = tuple(
+            -(1 - b[j]*T_w0[j])*mu for j, mu in enumerate(self.mu1, start=1)
+        )
+        self.c = (w1*d2T_w0[2]/dT_w0[2]**2,) + tuple(
+            w1*d2T_w0[j]/dT_w0[j] for j in range(2, s)
+        )
 
     @property
     def order(self) -> int:
@@ -260,11 +340,9 @@ class RKC2(TimeStepper):
         Y_curr = u + self.mu11 * dt * rhs_0
         for j in range(self.polygrad-1):
             rhs = self.problem.rhs(t + self.c[j]*dt, Y_curr)
-            Y_new = (  self.mu0[j] * Y_curr
-                     + self.nu[j] * Y_prev
-                     + ( 1 - self.mu0[j] - self.nu[j] ) * u
-                     + self.mu1[j] * dt * rhs
-                     + self.gamma[j] * dt * rhs_0)
+            Y_new = (u + self.mu0[j] * (Y_curr - u)
+                     + self.nu[j] * (Y_prev - u)
+                     + self.mu1[j] * dt * rhs + self.gamma[j] * dt * rhs_0)
             Y_prev = Y_curr
             Y_curr = Y_new
         return Y_curr
@@ -284,10 +362,7 @@ class RKL1(TimeStepper):
     polygrad: int = 4
 
     def __post_init__(self):
-        if isinstance(self.polygrad, bool) or not isinstance(self.polygrad, Integral):
-            raise TypeError("polygrad must be an integer >= 1 for RKL1")
-        if self.polygrad < 1:
-            raise ValueError("polygrad must be an integer >= 1 for RKL1")
+        _validate_polygrad(self.polygrad, 1, "RKL1")
         w1 = 2 / (self.polygrad * (self.polygrad + 1))
         self.mu11 = w1
         self.mu0 = tuple((2*j - 1) / j for j in range(2, self.polygrad + 1))
@@ -324,10 +399,7 @@ class RKL2(TimeStepper):
     polygrad: int = 4
 
     def __post_init__(self):
-        if isinstance(self.polygrad, bool) or not isinstance(self.polygrad, Integral):
-            raise TypeError("polygrad must be an integer >= 2 for RKL2")
-        if self.polygrad < 2:
-            raise ValueError("polygrad must be an integer >= 2 for RKL2")
+        _validate_polygrad(self.polygrad, 2, "RKL2")
         w1 = 4 / (self.polygrad*self.polygrad + self.polygrad - 2)
         b = [1/3, 1/3] + [
             (j*j + j - 2) / (2*j*(j + 1)) for j in range(2, self.polygrad + 1)

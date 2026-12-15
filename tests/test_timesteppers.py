@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from numpy.polynomial.legendre import legval
 
-from evoxels.timesteppers import RKL1, RKL2, ROCK2
+from evoxels.timesteppers import RKL1, RKL2, ROCK2, ExponentialRK2, RungeKutta4
 
 STEPPERS = (RKL1, RKL2, ROCK2)
 STAGE_CASES = [(RKL1, 1), (RKL2, 2), (ROCK2, 3)] + [
@@ -76,6 +76,35 @@ def test_global_convergence_order(cls):
         errors.append(abs(u - exact))
     expected = 2**stepper.order
     np.testing.assert_allclose(np.array(errors[:-1])/errors[1:], expected, rtol=0.12)
+
+
+def test_exponential_rk2_convergence_order():
+    pytest.importorskip("torch")
+    from evoxels.pdes.reaction_diffusion import ReactionDiffusion
+    from evoxels.voxelgrid import Grid, VoxelGridTorch
+
+    grid = Grid((16, 4, 4), (0, 0, 0), (1, 1, 1), "cell_center")
+    vg = VoxelGridTorch(grid, precision="float64", device="cpu")
+    problem = ReactionDiffusion(vg, D=1.0, f=lambda t, c, lib=None: (1 + t)*c*(1 - c))
+    x = np.arange(16)[:, None, None]
+    u0 = vg.init_scalar_field(0.5 + 0.2*np.cos(2*np.pi*x/16)*np.ones(grid.shape))
+
+    def integrate(cls, n):
+        stepper = cls(problem, 1.0/n)
+        u = u0
+        for k in range(n):
+            u = stepper.step(k/n, u)
+        return vg.to_numpy(u)
+
+    exact = integrate(RungeKutta4, 400)
+    errors = [np.abs(integrate(ExponentialRK2, n) - exact).max() for n in (10, 20, 40)]
+    np.testing.assert_allclose(np.array(errors[:-1])/errors[1:], 4, rtol=0.12)
+
+    # step_dt recomputes the spectral factors that step() caches.
+    stepper = ExponentialRK2(problem, 0.1)
+    assert stepper.order == 2
+    np.testing.assert_allclose(vg.to_numpy(ExponentialRK2(problem, 1.0).step_dt(0.3, 0.1, u0)),
+                               vg.to_numpy(stepper.step(0.3, u0)), rtol=1e-14)
 
 
 @pytest.mark.parametrize("cls", (RKL1, RKL2))
