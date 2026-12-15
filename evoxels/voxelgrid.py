@@ -86,11 +86,11 @@ class VoxelGrid(FDStencils):
                      for i, n in enumerate(self.shape))
     
     def fft_axes(self) -> tuple[Any, ...]:
-        return tuple(2 * self.lib.pi * self.lib.fft.fftfreq(points, step)
+        return tuple(2 * self.lib.pi * self.lib.fft.fftfreq(points, step, dtype=self.precision)
                      for points, step in zip(self.shape, self.spacing))
     
     def rfft_axes(self) -> tuple[Any, ...]:
-        return tuple(2 * self.lib.pi * self.lib.fft.rfftfreq(points, step)
+        return tuple(2 * self.lib.pi * self.lib.fft.rfftfreq(points, step, dtype=self.precision)
                      for points, step in zip(self.shape, self.spacing))
     
     def meshgrid(self) -> tuple[Any, ...]:
@@ -119,9 +119,9 @@ class VoxelGrid(FDStencils):
     
     def rfft_k_squared_nonperiodic(self):
         if self.convention == 'cell_center':
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0], dtype=self.precision)
         else:   
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0], dtype=self.precision)
         _, a_y, _ = self.fft_axes()
         _, _, a_z = self.rfft_axes()
         kx, ky, kz = self.lib.meshgrid(a_x, a_y, a_z, indexing='ij')
@@ -165,9 +165,9 @@ class VoxelGrid(FDStencils):
         for the FFT representation used with non-periodic x BCs.
         """
         if self.convention == 'cell_center':
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0], d=self.spacing[0], dtype=self.precision)
         else:   
-            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0])
+            a_x = 2*self.lib.pi*self.lib.fft.fftfreq(2*self.shape[0]-2, d=self.spacing[0], dtype=self.precision)
         _, a_y, _ = self.fft_axes()
         _, _, a_z = self.rfft_axes()
 
