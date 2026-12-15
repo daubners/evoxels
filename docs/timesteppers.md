@@ -155,9 +155,8 @@ The existing RKC implementations follow
 They cache Chebyshev values and derivatives at
 $w_0=1+\mathrm{damping}/s^2$ using the problem's backend.
 `RKC1` defaults to `damping=0.05`, and `RKC2` to `damping=2/13`.
-Use at least one stage for RKC1 and three for the current RKC2 implementation;
-the existing constructors do not explicitly validate these limits. Positive
-damping is required by their current derivative formulas.
+RKC1 requires at least one stage and RKC2 at least two. Positive damping is
+required by their current derivative formulas.
 
 For RKC1, $b_j=1/T_j(w_0)$ and $w_1=T_s(w_0)/T_s'(w_0)$.
 For RKC2, $b_j=T_j''(w_0)/(T_j'(w_0))^2$ for $j\geq2$,

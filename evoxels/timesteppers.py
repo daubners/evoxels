@@ -8,6 +8,16 @@ from .pdes import ODE, SemiLinearODE
 
 State = Any  # e.g. torch.Tensor or jax.Array
 
+
+def _validate_polygrad(polygrad, minimum, scheme):
+    """Require an integer stage count of at least ``minimum``."""
+    message = f"polygrad must be an integer >= {minimum} for {scheme}"
+    if isinstance(polygrad, bool) or not isinstance(polygrad, Integral):
+        raise TypeError(message)
+    if polygrad < minimum:
+        raise ValueError(message)
+
+
 class TimeStepper(ABC):
     """Abstract interface for single‐step timestepping schemes."""
 
@@ -244,6 +254,7 @@ class RKC1(TimeStepper):
     Based on the publication
     "Convergence properties of the Runge-Kutta-Chebyshev method" by
     Verwer, Hundsdorfer, Sommeijer (1990), doi: 10.1007/BF01386405
+    ``polygrad`` is the fixed number of stages (at least 1).
     """
     problem: ODE
     dt: float
@@ -251,6 +262,7 @@ class RKC1(TimeStepper):
     damping: float = 0.05
 
     def __post_init__(self):
+        _validate_polygrad(self.polygrad, 1, "RKC1")
         w0 = self.problem.vg.to_backend(1 + (self.damping/(self.polygrad**2)))
         s = self.problem.vg.arange(0, self.polygrad+1)
         T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
@@ -288,6 +300,7 @@ class RKC2(TimeStepper):
     Based on the publication
     "Convergence properties of the Runge-Kutta-Chebyshev method" by
     Verwer, Hundsdorfer, Sommeijer (1990), doi: 10.1007/BF01386405
+    ``polygrad`` is the fixed number of stages (at least 2).
     """
     problem: ODE
     dt: float
@@ -295,6 +308,7 @@ class RKC2(TimeStepper):
     damping: float = 2/13
 
     def __post_init__(self):
+        _validate_polygrad(self.polygrad, 2, "RKC2")
         w0 = self.problem.vg.to_backend(1 + (self.damping/self.polygrad**2))
         s = self.problem.vg.arange(0, self.polygrad+1)
         T_w0 = self.problem.vg.lib.cosh(s*self.problem.vg.lib.arccosh(w0))
@@ -310,8 +324,8 @@ class RKC2(TimeStepper):
         self.mu11 = b[1]*w1
         self.nu  = -(b[2:]/b[:-2])
         self.gamma = -(1-b[1:-1]*T_w0[1:-1])*self.mu1
-        self.c = w1 * (d2T_w0/dT_w0)[1:-1]
-        self.c = self.problem.vg.set(self.c, 0, self.c[1]/dT_w0[2])
+        c = w1 * (d2T_w0/dT_w0)
+        self.c = self.problem.vg.set(c[1:-1], 0, c[2]/dT_w0[2])
 
     @property
     def order(self) -> int:
@@ -347,10 +361,7 @@ class RKL1(TimeStepper):
     polygrad: int = 4
 
     def __post_init__(self):
-        if isinstance(self.polygrad, bool) or not isinstance(self.polygrad, Integral):
-            raise TypeError("polygrad must be an integer >= 1 for RKL1")
-        if self.polygrad < 1:
-            raise ValueError("polygrad must be an integer >= 1 for RKL1")
+        _validate_polygrad(self.polygrad, 1, "RKL1")
         w1 = 2 / (self.polygrad * (self.polygrad + 1))
         self.mu11 = w1
         self.mu0 = tuple((2*j - 1) / j for j in range(2, self.polygrad + 1))
@@ -387,10 +398,7 @@ class RKL2(TimeStepper):
     polygrad: int = 4
 
     def __post_init__(self):
-        if isinstance(self.polygrad, bool) or not isinstance(self.polygrad, Integral):
-            raise TypeError("polygrad must be an integer >= 2 for RKL2")
-        if self.polygrad < 2:
-            raise ValueError("polygrad must be an integer >= 2 for RKL2")
+        _validate_polygrad(self.polygrad, 2, "RKL2")
         w1 = 4 / (self.polygrad*self.polygrad + self.polygrad - 2)
         b = [1/3, 1/3] + [
             (j*j + j - 2) / (2*j*(j + 1)) for j in range(2, self.polygrad + 1)
